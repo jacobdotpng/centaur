@@ -288,6 +288,77 @@ def test_post_attaches_source_when_renderer_is_missing(tools_env, monkeypatch):
     assert run.commands("mmdc") == []
 
 
+@pytest.mark.parametrize(
+    "spawn_error",
+    [FileNotFoundError(2, "No such file or directory"), PermissionError(13, "Permission denied")],
+)
+def test_post_attaches_source_when_renderer_cannot_start(tools_env, spawn_error):
+    source = "flowchart LR\n  Slack --> API\r\n  API --> Sandbox  # café\n"
+    run = FakeRun()
+
+    def spawn_failing_run(command, **kwargs):
+        if command[0].endswith("mmdc"):
+            raise spawn_error
+        return run(command, **kwargs)
+
+    with pytest.raises(MermaidSourceAttachedError, match="could not start mermaid-cli"):
+        post(
+            source,
+            filename="arch.png",
+            comment="Proposed architecture",
+            destination={"channel_id": "C1", "thread_ts": "1.2"},
+            run=spawn_failing_run,
+            env=tools_env,
+        )
+
+    assert run.uploads == {"arch.mmd": source.encode("utf-8")}
+    [upload] = run.commands("slack")
+    assert upload[upload.index("--thread") + 1] == "1.2"
+    assert upload[upload.index("--comment") + 1] == f"Proposed architecture\n{RENDER_FAILED_NOTE}"
+
+
+def test_post_attaches_source_when_configured_mmdc_path_does_not_exist(tmp_path, tools_env):
+    """Spawning a nonexistent MERMAID_MMDC through the real subprocess.run still attaches."""
+    run = FakeRun()
+    env = {**tools_env, "MERMAID_MMDC": str(tmp_path / "missing" / "mmdc")}
+
+    def real_mmdc_run(command, **kwargs):
+        if command[0].endswith("mmdc"):
+            return subprocess.run(command, **kwargs)
+        return run(command, **kwargs)
+
+    with pytest.raises(MermaidSourceAttachedError, match="could not start mermaid-cli"):
+        post(
+            VALID, destination={"channel_id": "C1", "thread_ts": "1.2"}, run=real_mmdc_run, env=env
+        )
+
+    assert run.uploads == {"diagram.mmd": VALID.encode("utf-8")}
+
+
+def test_render_normalizes_spawn_errors(tmp_path, tools_env):
+    def failing_run(command, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with pytest.raises(MermaidRenderError, match="could not start mermaid-cli"):
+        render(VALID, tmp_path / "out.png", run=failing_run, env=tools_env)
+    assert not (tmp_path / "out.png").exists()
+
+
+def test_post_reports_slack_spawn_failure_as_mermaid_error(tools_env):
+    def failing_run(command, **kwargs):
+        if command[0].endswith("slack"):
+            raise PermissionError(13, "Permission denied")
+        return FakeRun()(command, **kwargs)
+
+    with pytest.raises(MermaidError, match="could not start slack upload"):
+        post(
+            VALID,
+            destination={"channel_id": "C1", "thread_ts": "1.2"},
+            run=failing_run,
+            env=tools_env,
+        )
+
+
 def test_post_render_failure_reports_when_source_upload_also_fails(tools_env):
     run = FakeRun(mmdc_code=1, mmdc_stderr=PARSE_ERROR, slack_code=1)
     with pytest.raises(MermaidRenderError) as excinfo:

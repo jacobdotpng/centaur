@@ -185,6 +185,9 @@ def render(
             raise MermaidRenderError(
                 f"mermaid-cli timed out after {RENDER_TIMEOUT_SECONDS}s"
             ) from exc
+        except OSError as exc:
+            # A missing or non-executable MERMAID_MMDC fails at spawn time.
+            raise MermaidRenderError(f"could not start mermaid-cli ({mmdc}): {exc}") from exc
         if result.returncode != 0:
             raise MermaidRenderError(_clean_error(result.stderr, result.stdout))
         if not rendered_path.is_file():
@@ -254,6 +257,8 @@ def upload_to_slack(
         )
     except subprocess.TimeoutExpired as exc:
         raise MermaidError(f"slack upload timed out after {UPLOAD_TIMEOUT_SECONDS}s") from exc
+    except OSError as exc:
+        raise MermaidError(f"could not start slack upload: {exc}") from exc
     if result.returncode != 0:
         detail = (result.stdout + result.stderr).strip() or f"exit {result.returncode}"
         raise MermaidError(f"slack upload failed: {detail}")

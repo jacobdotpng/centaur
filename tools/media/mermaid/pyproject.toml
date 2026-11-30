@@ -1,6 +1,6 @@
 [project]
 name = "mermaid"
-description = "Render Mermaid diagrams to PNG and post them to the current Slack thread"
+description = "Render Mermaid diagrams to PNG and post them, with their .mmd source, to the current Slack thread"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [

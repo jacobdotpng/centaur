@@ -235,7 +235,7 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     )
     assert result["ok"] is True
     assert "FTEST123" in result["upload"]
-    [request] = requests
+    request, source_request = requests
     url = urllib.parse.urlparse(request.full_url)
     query = urllib.parse.parse_qs(url.query)
     assert request.get_method() == "POST"
@@ -250,7 +250,20 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     assert request.get_header("Authorization") == "Bearer CENTAUR_API_BEARER_TOKEN"
     assert request.data == keep.read_bytes()
     assert_png(request.data)
+    # The editable source follows through the same proxy, into the same thread.
+    source_url = urllib.parse.urlparse(source_request.full_url)
+    source_query = urllib.parse.parse_qs(source_url.query)
+    assert source_url.path == "/api/slack/files/upload"
+    assert source_query["channel_id"] == ["C1234567890"]
+    assert source_query["thread_ts"] == ["1700000000.000100"]
+    assert source_query["filename"] == ["diagram.mmd"]
+    assert "initial_comment" not in source_query
+    assert source_request.get_header("Content-type") == "text/plain"
+    assert source_request.get_header("Authorization") == "Bearer CENTAUR_API_BEARER_TOKEN"
+    assert source_request.data == VALID.encode("utf-8")
+    assert result["source_filename"] == "diagram.mmd"
     save_evidence("upload-body.png", request.data)
+    save_evidence("upload-body.mmd", source_request.data)
     save_evidence(
         "upload-request.json",
         json.dumps(
@@ -267,11 +280,42 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     )
 
 
-def test_post_invalid_source_never_calls_upload(renderer, slack_transport):
+def _assert_only_source_attached(requests, source):
+    [request] = requests
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+    assert query["channel_id"] == ["C1234567890"]
+    assert query["thread_ts"] == ["1700000000.000100"]
+    assert query["filename"] == ["diagram.mmd"]
+    assert query["initial_comment"] == [client.RENDER_FAILED_NOTE]
+    assert request.get_header("Content-type") == "text/plain"
+    assert request.data == source.encode("utf-8")
+    save_evidence("render-failed-source-upload.mmd", request.data)
+
+
+def test_post_invalid_source_attaches_only_mmd(renderer, slack_transport):
     dispatch, requests, _ = slack_transport
-    with pytest.raises(client.MermaidRenderError, match="Parse error"):
+    with pytest.raises(client.MermaidSourceAttachedError, match="Parse error"):
         client.post(INVALID, run=dispatch)
-    assert requests == []
+    _assert_only_source_attached(requests, INVALID)
+
+
+def test_post_stubbed_render_failure_attaches_only_mmd(slack_transport, tmp_path, monkeypatch):
+    dispatch, requests, _ = slack_transport
+    chrome = tmp_path / "chrome"
+    chrome.touch()
+    monkeypatch.setenv("MERMAID_CHROME_PATH", str(chrome))
+    monkeypatch.setenv("MERMAID_MMDC", "/test/mmdc")
+
+    def run(command, **kwargs):
+        if command[0] == "/test/mmdc":
+            return subprocess.CompletedProcess(
+                command, 1, "", "Error: Error: Parse error on line 2:\n"
+            )
+        return dispatch(command, **kwargs)
+
+    with pytest.raises(client.MermaidSourceAttachedError, match="Parse error on line 2"):
+        client.post(INVALID, run=run)
+    _assert_only_source_attached(requests, INVALID)
 
 
 def test_post_reports_real_upload_cli_proxy_denial(upload_transport):
@@ -316,7 +360,10 @@ def test_post_cleans_temporary_png_after_upload(upload_transport, denied):
     def run(command, **kwargs):
         if command[0] == "/test/slack":
             paths.append(Path(command[3]))
-            assert_png(paths[-1].read_bytes())
+            if paths[-1].suffix == ".png":
+                assert_png(paths[-1].read_bytes())
+            else:
+                assert paths[-1].read_bytes() == VALID.encode("utf-8")
         return dispatch(command, **kwargs)
 
     if denied:
@@ -324,7 +371,9 @@ def test_post_cleans_temporary_png_after_upload(upload_transport, denied):
             client.post(VALID, run=run)
     else:
         assert client.post(VALID, run=run)["ok"] is True
-    assert len(requests) == 1
-    assert len(paths) == 1
-    assert not paths[0].exists()
-    assert not paths[0].parent.exists()
+    expected = 1 if denied else 2
+    assert len(requests) == expected
+    assert len(paths) == expected
+    for path in paths:
+        assert not path.exists()
+        assert not path.parent.exists()

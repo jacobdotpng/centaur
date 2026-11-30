@@ -11,7 +11,10 @@ import typer
 
 app = typer.Typer(
     name="mermaid",
-    help="Render Mermaid diagrams to PNG with the sandbox's baked Chrome, and post them to Slack.",
+    help=(
+        "Render Mermaid diagrams to PNG with the sandbox's baked Chrome, and post them "
+        "with their .mmd source to Slack."
+    ),
     epilog=(
         "Mermaid syntax reference: https://mermaid.js.org/intro/syntax-reference.html\n\n"
         "Render locally: mermaid render diagram.mmd -o diagram.png\n\n"
@@ -25,9 +28,12 @@ DEFAULT_ALT_TEXT = "Mermaid architecture diagram"
 
 
 def _read_source(path: str) -> str:
+    # Read bytes so line endings survive: the attached .mmd must be
+    # byte-identical to the source that was rendered.
     if path == "-":
-        return sys.stdin.read()
-    return Path(path).read_text(encoding="utf-8")
+        stream = getattr(sys.stdin, "buffer", None)
+        return stream.read().decode("utf-8") if stream is not None else sys.stdin.read()
+    return Path(path).read_bytes().decode("utf-8")
 
 
 def _fail(message: str) -> None:
@@ -66,22 +72,26 @@ def post(
     comment: Annotated[
         str | None, typer.Option("--comment", "-c", help="Message posted with the image")
     ] = None,
-    filename: Annotated[str, typer.Option(help="Uploaded PNG filename")] = "diagram.png",
+    filename: Annotated[
+        str, typer.Option(help="Uploaded PNG filename; the source is uploaded as <name>.mmd")
+    ] = "diagram.png",
     alt_text: Annotated[str, typer.Option("--alt-text", help="Image alt text")] = DEFAULT_ALT_TEXT,
     keep: Annotated[
         Path | None, typer.Option("--keep", help="Also save the rendered PNG here")
     ] = None,
     scale: Annotated[float, typer.Option(help="PNG scale factor (0.1 to 4.0)")] = 2.0,
 ) -> None:
-    """Render SOURCE_PATH and upload the PNG to the current Slack thread.
+    """Render SOURCE_PATH and upload the PNG and its .mmd source to the current Slack thread.
 
     The destination comes from the API-owned session context, and the upload
     goes through the existing `slack upload` proxy, so no extra credentials
-    are needed. If rendering fails, nothing is uploaded and the command exits
-    non-zero: put the Mermaid source in a ```mermaid code block in your reply
-    and say the diagram could not be rendered.
+    are needed. The .mmd is the exact source that was rendered; set
+    MERMAID_ATTACH_SOURCE=0 to post only the PNG. If rendering fails, only the
+    .mmd is uploaded and the command exits non-zero: say in your reply that the
+    diagram could not be rendered. If nothing could be uploaded, put the
+    Mermaid source in a ```mermaid code block in your reply instead.
     """
-    from .client import MermaidError, MermaidRenderError
+    from .client import MermaidError, MermaidRenderError, MermaidSourceAttachedError
     from .client import post as post_png
 
     try:
@@ -92,6 +102,13 @@ def post(
             alt_text=alt_text,
             keep=keep,
             scale=scale,
+        )
+    except MermaidSourceAttachedError as exc:
+        _fail(
+            f"render failed: {exc}\n"
+            f"The Mermaid source was attached to the thread as {exc.source_filename}; "
+            "no PNG was posted. Say in your reply that the diagram could not be rendered "
+            "and point to the attached source instead of pasting it."
         )
     except MermaidRenderError as exc:
         _fail(

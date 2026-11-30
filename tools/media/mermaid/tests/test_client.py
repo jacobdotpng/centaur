@@ -8,8 +8,11 @@ from centaur_tool_mermaid import client
 from centaur_tool_mermaid.client import (
     CHROME_ARGS,
     PNG_SIGNATURE,
+    RENDER_FAILED_NOTE,
     MermaidError,
     MermaidRenderError,
+    MermaidSourceAttachedError,
+    attach_source_enabled,
     find_chrome,
     post,
     render,
@@ -29,14 +32,24 @@ PARSE_ERROR = (
 class FakeRun:
     """Stand-in for subprocess.run that emulates mmdc and `slack upload`."""
 
-    def __init__(self, *, mmdc_code=0, mmdc_stderr="", png=PNG_SIGNATURE + b"data", slack_code=0):
+    def __init__(
+        self,
+        *,
+        mmdc_code=0,
+        mmdc_stderr="",
+        png=PNG_SIGNATURE + b"data",
+        slack_code=0,
+        slack_fail_suffix=None,
+    ):
         self.calls: list[list[str]] = []
         self.mmdc_code = mmdc_code
         self.mmdc_stderr = mmdc_stderr
         self.png = png
         self.slack_code = slack_code
+        self.slack_fail_suffix = slack_fail_suffix
         self.puppeteer_config: dict | None = None
-        self.uploaded: bytes | None = None
+        self.rendered_source: bytes | None = None
+        self.uploads: dict[str, bytes] = {}
 
     def __call__(self, command, **kwargs):
         self.calls.append(list(command))
@@ -44,12 +57,23 @@ class FakeRun:
             config = Path(command[command.index("--puppeteerConfigFile") + 1])
             self.puppeteer_config = json.loads(config.read_text())
             assert kwargs["env"]["PUPPETEER_SKIP_DOWNLOAD"] == "1"
+            self.rendered_source = Path(command[command.index("--input") + 1]).read_bytes()
             if self.mmdc_code == 0:
                 Path(command[command.index("--output") + 1]).write_bytes(self.png)
             return subprocess.CompletedProcess(command, self.mmdc_code, "", self.mmdc_stderr)
-        self.uploaded = Path(command[3]).read_bytes()
-        out = "✓ Uploaded diagram.png\nF123" if self.slack_code == 0 else "Error: not_in_channel"
-        return subprocess.CompletedProcess(command, self.slack_code, out, "")
+        path = Path(command[3])
+        code = self.slack_code
+        if self.slack_fail_suffix and path.suffix == self.slack_fail_suffix:
+            code = 1
+        if code == 0:
+            self.uploads[path.name] = path.read_bytes()
+        out = f"✓ Uploaded {path.name}\nF123" if code == 0 else "Error: not_in_channel"
+        return subprocess.CompletedProcess(command, code, out, "")
+
+    @property
+    def uploaded(self):
+        """Bytes of the uploaded PNG."""
+        return next(data for name, data in self.uploads.items() if name.endswith(".png"))
 
     def commands(self, name):
         return [call for call in self.calls if call[0].endswith(name)]
@@ -161,7 +185,7 @@ def test_post_uploads_png_to_thread_through_slack_upload(tmp_path, tools_env):
         env=tools_env,
     )
 
-    [upload] = run.commands("slack")
+    upload, source_upload = run.commands("slack")
     assert upload[:3] == ["/usr/bin/slack", "upload", "C0123456789"]
     assert Path(upload[3]).name == "diagram.png"
     assert upload[4:] == [
@@ -180,18 +204,142 @@ def test_post_uploads_png_to_thread_through_slack_upload(tmp_path, tools_env):
     assert result["thread_ts"] == "1700000000.000100"
     assert "F123" in result["upload"]
     assert not Path(upload[3]).exists()
+    # The editable source goes to the same thread, without repeating the caption.
+    assert source_upload[:3] == ["/usr/bin/slack", "upload", "C0123456789"]
+    assert Path(source_upload[3]).name == "diagram.mmd"
+    assert source_upload[4:] == [
+        "--thread",
+        "1700000000.000100",
+        "--content-type",
+        "text/plain",
+    ]
+    assert result["source_filename"] == "diagram.mmd"
+    assert "diagram.mmd" in result["source_upload"]
+    assert not Path(source_upload[3]).exists()
 
 
-def test_post_does_not_upload_when_render_fails(tools_env):
+@pytest.mark.parametrize(
+    "source",
+    [
+        VALID,
+        "flowchart LR\r\n  A[Café ☕] --> B\r\n",
+        "%% no trailing newline\nsequenceDiagram\n  A->>B: hi\t\u00a0",
+    ],
+    ids=["lf", "crlf-unicode", "no-trailing-newline"],
+)
+def test_post_uploads_source_byte_identical_to_rendered_input(tools_env, source):
+    run = FakeRun()
+
+    result = post(
+        source,
+        filename="architecture",
+        destination={"channel_id": "C1", "thread_ts": "1.2"},
+        run=run,
+        env=tools_env,
+    )
+
+    assert sorted(run.uploads) == ["architecture.mmd", "architecture.png"]
+    assert run.uploads["architecture.mmd"] == source.encode("utf-8")
+    assert run.uploads["architecture.mmd"] == run.rendered_source
+    assert result["filename"] == "architecture.png"
+    assert result["source_filename"] == "architecture.mmd"
+
+
+def test_post_attaches_source_with_failure_note_when_render_fails(tools_env):
+    source = "flowchart LR\n  A -->> -- B[\n"
     run = FakeRun(mmdc_code=1, mmdc_stderr=PARSE_ERROR)
-    with pytest.raises(MermaidRenderError):
+
+    with pytest.raises(MermaidSourceAttachedError) as excinfo:
+        post(
+            source,
+            filename="plan.png",
+            comment="Proposed architecture",
+            destination={"channel_id": "C1", "thread_ts": "1.2"},
+            run=run,
+            env=tools_env,
+        )
+
+    assert isinstance(excinfo.value, MermaidRenderError)
+    assert "Parse error on line 2" in str(excinfo.value)
+    assert excinfo.value.source_filename == "plan.mmd"
+    assert "plan.mmd" in excinfo.value.upload
+    [upload] = run.commands("slack")
+    assert upload[2] == "C1"
+    assert Path(upload[3]).name == "plan.mmd"
+    assert upload[upload.index("--thread") + 1] == "1.2"
+    assert upload[upload.index("--content-type") + 1] == "text/plain"
+    note = upload[upload.index("--comment") + 1]
+    assert note == f"Proposed architecture\n{RENDER_FAILED_NOTE}"
+    assert "rendering failed" in note
+    assert run.uploads == {"plan.mmd": source.encode("utf-8")}
+
+
+def test_post_attaches_source_when_renderer_is_missing(tools_env, monkeypatch):
+    run = FakeRun()
+    env = {k: v for k, v in tools_env.items() if k != "MERMAID_MMDC"}
+    monkeypatch.setattr(
+        client.shutil, "which", lambda name: "/usr/bin/slack" if name == "slack" else None
+    )
+
+    with pytest.raises(MermaidSourceAttachedError, match="mmdc"):
+        post(VALID, destination={"channel_id": "C1", "thread_ts": "1.2"}, run=run, env=env)
+
+    assert list(run.uploads) == ["diagram.mmd"]
+    assert run.commands("mmdc") == []
+
+
+def test_post_render_failure_reports_when_source_upload_also_fails(tools_env):
+    run = FakeRun(mmdc_code=1, mmdc_stderr=PARSE_ERROR, slack_code=1)
+    with pytest.raises(MermaidRenderError) as excinfo:
         post(
             "flowchart LR\n  A -->> -- B[\n",
             destination={"channel_id": "C1", "thread_ts": "1.2"},
             run=run,
             env=tools_env,
         )
+    assert not isinstance(excinfo.value, MermaidSourceAttachedError)
+    assert "Parse error on line 2" in str(excinfo.value)
+    assert "attaching the Mermaid source also failed" in str(excinfo.value)
+
+
+def test_post_reports_source_upload_failure_after_png_posted(tools_env):
+    run = FakeRun(slack_fail_suffix=".mmd")
+    with pytest.raises(MermaidError, match=r"PNG was posted, but attaching diagram\.mmd failed"):
+        post(VALID, destination={"channel_id": "C1", "thread_ts": "1.2"}, run=run, env=tools_env)
+    assert list(run.uploads) == ["diagram.png"]
+
+
+@pytest.mark.parametrize("value", ["0", "false", "No", " off "])
+def test_attach_source_switch_disables_mmd_upload(tools_env, value):
+    env = {**tools_env, "MERMAID_ATTACH_SOURCE": value}
+    assert attach_source_enabled(env) is False
+    run = FakeRun()
+
+    result = post(VALID, destination={"channel_id": "C1", "thread_ts": "1.2"}, run=run, env=env)
+
+    assert list(run.uploads) == ["diagram.png"]
+    assert result["source_filename"] is None
+    assert result["source_upload"] is None
+
+
+def test_attach_source_switch_disabled_keeps_no_upload_on_render_failure(tools_env):
+    env = {**tools_env, "MERMAID_ATTACH_SOURCE": "0"}
+    run = FakeRun(mmdc_code=1, mmdc_stderr=PARSE_ERROR)
+    with pytest.raises(MermaidRenderError) as excinfo:
+        post(
+            "flowchart LR\n  A -->> -- B[\n",
+            destination={"channel_id": "C1", "thread_ts": "1.2"},
+            run=run,
+            env=env,
+        )
+    assert not isinstance(excinfo.value, MermaidSourceAttachedError)
     assert run.commands("slack") == []
+
+
+@pytest.mark.parametrize("value", [None, "", "1", "true", "yes", "on"])
+def test_attach_source_switch_defaults_on(value):
+    env = {} if value is None else {"MERMAID_ATTACH_SOURCE": value}
+    assert attach_source_enabled(env) is True
 
 
 def test_post_reports_upload_failure(tools_env):
@@ -212,9 +360,11 @@ def test_post_resolves_destination_from_session_context(monkeypatch, tools_env):
 
     post(VALID, run=run, env=tools_env)
 
-    [upload] = run.commands("slack")
-    assert upload[2] == "C0AJ07U8Z1N"
-    assert upload[upload.index("--thread") + 1] == "1712.000001"
+    uploads = run.commands("slack")
+    assert len(uploads) == 2
+    for upload in uploads:
+        assert upload[2] == "C0AJ07U8Z1N"
+        assert upload[upload.index("--thread") + 1] == "1712.000001"
 
 
 def test_post_refuses_non_slack_surfaces(monkeypatch, tools_env):

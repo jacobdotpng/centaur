@@ -17,6 +17,12 @@ MAX_SCALE = 4.0
 RENDER_TIMEOUT_SECONDS = 120
 UPLOAD_TIMEOUT_SECONDS = 180
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# The single switch for attaching the editable `.mmd` source next to each
+# posted PNG (and on its own when rendering fails). Default on; set to
+# 0/false/no/off to post only the PNG.
+ATTACH_SOURCE_ENV = "MERMAID_ATTACH_SOURCE"
+_FALSE_VALUES = {"0", "false", "no", "off"}
+RENDER_FAILED_NOTE = "Diagram rendering failed; the Mermaid source is attached."
 
 # Chrome runs as the sandbox's non-root user inside a container without
 # unprivileged user namespaces, so Chrome's own sandbox cannot start.
@@ -33,6 +39,21 @@ class MermaidError(RuntimeError):
 
 class MermaidRenderError(MermaidError):
     """mermaid-cli rejected the diagram or failed to produce a PNG."""
+
+
+class MermaidSourceAttachedError(MermaidRenderError):
+    """Rendering failed, but the `.mmd` source was uploaded to the thread."""
+
+    def __init__(self, message: str, *, source_filename: str, upload: str) -> None:
+        super().__init__(message)
+        self.source_filename = source_filename
+        self.upload = upload
+
+
+def attach_source_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Whether `post` attaches the `.mmd` source; on unless explicitly disabled."""
+    env = os.environ if env is None else env
+    return env.get(ATTACH_SOURCE_ENV, "").strip().lower() not in _FALSE_VALUES
 
 
 def _version_key(path: Path) -> tuple[int, ...]:
@@ -129,7 +150,7 @@ def render(
         input_path = work_dir / "diagram.mmd"
         rendered_path = work_dir / "diagram.png"
         config_path = work_dir / "puppeteer.json"
-        input_path.write_text(source, encoding="utf-8")
+        input_path.write_bytes(source.encode("utf-8"))
         config_path.write_text(
             json.dumps({"executablePath": chrome, "headless": True, "args": CHROME_ARGS})
         )
@@ -196,14 +217,15 @@ def current_slack_destination() -> dict[str, str]:
 
 
 def upload_to_slack(
-    png: Path,
+    path: Path,
     destination: Mapping[str, str],
     *,
     comment: str | None = None,
     alt_text: str | None = None,
+    content_type: str = "image/png",
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> str:
-    """Upload ``png`` through the existing `slack upload` proxy command.
+    """Upload ``path`` through the existing `slack upload` proxy command.
 
     `slack upload` posts through the Centaur API server's
     `/api/slack/files/upload` proxy with the sandbox's principal-scoped
@@ -216,11 +238,11 @@ def upload_to_slack(
         slack,
         "upload",
         destination["channel_id"],
-        str(png),
+        str(path),
         "--thread",
         destination["thread_ts"],
         "--content-type",
-        "image/png",
+        content_type,
     ]
     if comment:
         command += ["--comment", comment]
@@ -238,6 +260,10 @@ def upload_to_slack(
     return result.stdout.strip()
 
 
+def _source_filename(png_name: str) -> str:
+    return f"{Path(png_name).stem}.mmd"
+
+
 def post(
     source: str,
     *,
@@ -250,16 +276,55 @@ def post(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Render ``source`` and upload the PNG to the current Slack thread."""
+    """Render ``source`` and upload the PNG to the current Slack thread.
+
+    Unless ``MERMAID_ATTACH_SOURCE`` disables it, the exact source is also
+    uploaded as ``<name>.mmd`` in the same thread. If rendering fails, the
+    `.mmd` is still uploaded (with a note that rendering failed) and
+    :class:`MermaidSourceAttachedError` is raised.
+    """
     _validate_source(source)
     name = Path(filename).name
     if not name.lower().endswith(".png"):
         name = f"{name}.png"
+    attach_source = attach_source_enabled(env)
+    source_name = _source_filename(name) if attach_source else None
     target = destination or current_slack_destination()
     with tempfile.TemporaryDirectory(prefix="mermaid-post-") as work:
-        png = Path(work) / name
-        rendered = render(source, png, scale=scale, run=run, env=env)
+        work_dir = Path(work)
+        png = work_dir / name
+        source_path = None
+        if source_name is not None:
+            source_path = work_dir / source_name
+            source_path.write_bytes(source.encode("utf-8"))
+        try:
+            rendered = render(source, png, scale=scale, run=run, env=env)
+        except MermaidError as exc:
+            if source_path is None:
+                raise
+            note = f"{comment}\n{RENDER_FAILED_NOTE}" if comment else RENDER_FAILED_NOTE
+            try:
+                source_upload = upload_to_slack(
+                    source_path, target, comment=note, content_type="text/plain", run=run
+                )
+            except MermaidError as upload_exc:
+                raise MermaidRenderError(
+                    f"{exc}\nattaching the Mermaid source also failed: {upload_exc}"
+                ) from exc
+            raise MermaidSourceAttachedError(
+                str(exc), source_filename=source_name, upload=source_upload
+            ) from exc
         upload_output = upload_to_slack(png, target, comment=comment, alt_text=alt_text, run=run)
+        source_upload = None
+        if source_path is not None:
+            try:
+                source_upload = upload_to_slack(
+                    source_path, target, content_type="text/plain", run=run
+                )
+            except MermaidError as exc:
+                raise MermaidError(
+                    f"the PNG was posted, but attaching {source_name} failed: {exc}"
+                ) from exc
         if keep is not None:
             keep.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(png, keep)
@@ -267,10 +332,12 @@ def post(
         "ok": True,
         "bytes": rendered["bytes"],
         "filename": name,
+        "source_filename": source_name,
         "channel_id": target["channel_id"],
         "thread_ts": target["thread_ts"],
         "kept": str(keep) if keep is not None else None,
         "upload": upload_output,
+        "source_upload": source_upload,
     }
 
 
@@ -284,7 +351,7 @@ class MermaidClient:
     def post(
         self, source: str, comment: str | None = None, filename: str = "diagram.png"
     ) -> dict[str, Any]:
-        """Render Mermaid source and upload the PNG to the current Slack thread."""
+        """Render Mermaid source; upload the PNG and its .mmd source to the Slack thread."""
         return post(source, comment=comment, filename=filename)
 
 

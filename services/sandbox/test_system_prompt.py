@@ -106,6 +106,8 @@ class SystemPromptTest(unittest.TestCase):
         self.assertIn("include a Mermaid diagram automatically, without being asked", prompt)
         self.assertIn('`mermaid post diagram.mmd --comment "<one-line caption>"`', prompt)
         self.assertIn("uploads it to the current Slack thread through `slack upload`", prompt)
+        self.assertIn("the exact source as an editable `<name>.mmd` file", prompt)
+        self.assertIn("say in your reply that the diagram could not be rendered", prompt)
         self.assertIn("put the Mermaid source in a ```mermaid code block in your reply", prompt)
         self.assertIn("say the diagram could not be rendered", prompt)
         self.assertIn('unless `mermaid post` printed `"ok": true`', prompt)

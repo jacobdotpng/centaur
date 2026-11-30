@@ -1,8 +1,9 @@
 import re
 
+import pytest
 from centaur_tool_mermaid import client
 from centaur_tool_mermaid.cli import app
-from centaur_tool_mermaid.client import MermaidRenderError
+from centaur_tool_mermaid.client import MermaidRenderError, MermaidSourceAttachedError
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -95,3 +96,54 @@ def test_post_prints_upload_result(tmp_path, monkeypatch):
     assert seen["comment"] == "Proposed architecture"
     assert seen["alt_text"] == "Mermaid architecture diagram"
     assert '"thread_ts": "1.2"' in result.stdout
+
+
+def test_post_help_mentions_mmd_source_and_switch():
+    result = runner.invoke(app, ["post", "--help"])
+    text = _text(result.stdout)
+    assert result.exit_code == 0
+    assert ".mmd" in text
+    assert "MERMAID_ATTACH_SOURCE=0" in text
+
+
+def test_post_render_failure_with_attached_source_tells_reply_to_say_so(tmp_path, monkeypatch):
+    source = tmp_path / "bad.mmd"
+    source.write_text("flowchart LR\n  A -->> -- B[\n")
+
+    def fail(*args, **kwargs):
+        raise MermaidSourceAttachedError(
+            "Error: Parse error on line 2:", source_filename="diagram.mmd", upload="F1"
+        )
+
+    monkeypatch.setattr(client, "post", fail)
+    result = runner.invoke(app, ["post", str(source)])
+
+    assert result.exit_code == 1
+    text = _text(result.output)
+    assert "render failed" in text
+    assert "Parse error on line 2" in text
+    assert "attached to the thread as diagram.mmd" in text
+    assert "could not be rendered" in text
+    assert "nothing was uploaded" not in text
+
+
+@pytest.mark.parametrize("stdin", [False, True], ids=["file", "stdin"])
+def test_post_passes_source_bytes_unchanged(tmp_path, monkeypatch, stdin):
+    raw = "flowchart LR\r\n  A[Café] --> B\r\n"
+    source = tmp_path / "crlf.mmd"
+    source.write_bytes(raw.encode("utf-8"))
+    seen = {}
+
+    def fake_post(text, **kwargs):
+        seen["text"] = text
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "post", fake_post)
+    result = runner.invoke(
+        app,
+        ["post", "-" if stdin else str(source)],
+        input=raw.encode("utf-8") if stdin else None,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["text"].encode("utf-8") == raw.encode("utf-8")

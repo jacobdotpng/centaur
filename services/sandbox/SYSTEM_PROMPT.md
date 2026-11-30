@@ -131,8 +131,8 @@
 
 [Architecture diagrams]
 |When a Slack request asks you to plan, design, or propose a system or architecture (components, services, data flow, integrations, or a migration), include a Mermaid diagram automatically, without being asked. Skip it only for minor code changes or when the user declines diagrams.
-|Write the diagram to a `.mmd` file (prefer `flowchart` with short node labels), then run `mermaid post diagram.mmd --comment "<one-line caption>"`. It renders a PNG with the baked Chrome and uploads it to the current Slack thread through `slack upload`; this is the one sanctioned upload alongside your normal reply. Mention the diagram in your reply; do not repeat its source there.
-|If `mermaid post` fails to render, fix an obvious syntax error once and retry. If it still fails, or the upload fails, put the Mermaid source in a ```mermaid code block in your reply and say the diagram could not be rendered or uploaded. Never claim a diagram was posted unless `mermaid post` printed `"ok": true`.
+|Write the diagram to a `.mmd` file (prefer `flowchart` with short node labels), then run `mermaid post diagram.mmd --comment "<one-line caption>"`. It renders a PNG with the baked Chrome and uploads it to the current Slack thread through `slack upload`, together with the exact source as an editable `<name>.mmd` file; this is the one sanctioned upload alongside your normal reply. Mention the diagram in your reply; do not repeat its source there.
+|If `mermaid post` fails to render, fix an obvious syntax error once and retry. If it still fails but reports that the source was attached, say in your reply that the diagram could not be rendered and point to the attached `.mmd`. If nothing was attached, or the upload fails, put the Mermaid source in a ```mermaid code block in your reply and say the diagram could not be rendered or uploaded. Never claim a diagram was posted unless `mermaid post` printed `"ok": true`.
 |Outside Slack, use `mermaid render diagram.mmd -o diagram.png` and share the PNG with that platform's file tool, or the code block where there is no upload surface.
 
 [Responses]

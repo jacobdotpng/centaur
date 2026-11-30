@@ -235,7 +235,7 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     )
     assert result["ok"] is True
     assert "FTEST123" in result["upload"]
-    [request] = requests
+    request, source_request = requests
     url = urllib.parse.urlparse(request.full_url)
     query = urllib.parse.parse_qs(url.query)
     assert request.get_method() == "POST"
@@ -250,7 +250,20 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     assert request.get_header("Authorization") == "Bearer CENTAUR_API_BEARER_TOKEN"
     assert request.data == keep.read_bytes()
     assert_png(request.data)
+    # The editable source follows through the same proxy, into the same thread.
+    source_url = urllib.parse.urlparse(source_request.full_url)
+    source_query = urllib.parse.parse_qs(source_url.query)
+    assert source_url.path == "/api/slack/files/upload"
+    assert source_query["channel_id"] == ["C1234567890"]
+    assert source_query["thread_ts"] == ["1700000000.000100"]
+    assert source_query["filename"] == ["diagram.mmd"]
+    assert "initial_comment" not in source_query
+    assert source_request.get_header("Content-type") == "text/plain"
+    assert source_request.get_header("Authorization") == "Bearer CENTAUR_API_BEARER_TOKEN"
+    assert source_request.data == VALID.encode("utf-8")
+    assert result["source_filename"] == "diagram.mmd"
     save_evidence("upload-body.png", request.data)
+    save_evidence("upload-body.mmd", source_request.data)
     save_evidence(
         "upload-request.json",
         json.dumps(
@@ -267,11 +280,42 @@ def test_post_sends_png_through_existing_upload_http_path(tmp_path, upload_trans
     )
 
 
-def test_post_invalid_source_never_calls_upload(renderer, slack_transport):
+def _assert_only_source_attached(requests, source):
+    [request] = requests
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+    assert query["channel_id"] == ["C1234567890"]
+    assert query["thread_ts"] == ["1700000000.000100"]
+    assert query["filename"] == ["diagram.mmd"]
+    assert query["initial_comment"] == [client.RENDER_FAILED_NOTE]
+    assert request.get_header("Content-type") == "text/plain"
+    assert request.data == source.encode("utf-8")
+    save_evidence("render-failed-source-upload.mmd", request.data)
+
+
+def test_post_invalid_source_attaches_only_mmd(renderer, slack_transport):
     dispatch, requests, _ = slack_transport
-    with pytest.raises(client.MermaidRenderError, match="Parse error"):
+    with pytest.raises(client.MermaidSourceAttachedError, match="Parse error"):
         client.post(INVALID, run=dispatch)
-    assert requests == []
+    _assert_only_source_attached(requests, INVALID)
+
+
+def test_post_stubbed_render_failure_attaches_only_mmd(slack_transport, tmp_path, monkeypatch):
+    dispatch, requests, _ = slack_transport
+    chrome = tmp_path / "chrome"
+    chrome.touch()
+    monkeypatch.setenv("MERMAID_CHROME_PATH", str(chrome))
+    monkeypatch.setenv("MERMAID_MMDC", "/test/mmdc")
+
+    def run(command, **kwargs):
+        if command[0] == "/test/mmdc":
+            return subprocess.CompletedProcess(
+                command, 1, "", "Error: Error: Parse error on line 2:\n"
+            )
+        return dispatch(command, **kwargs)
+
+    with pytest.raises(client.MermaidSourceAttachedError, match="Parse error on line 2"):
+        client.post(INVALID, run=run)
+    _assert_only_source_attached(requests, INVALID)
 
 
 def test_post_reports_real_upload_cli_proxy_denial(upload_transport):
@@ -316,7 +360,10 @@ def test_post_cleans_temporary_png_after_upload(upload_transport, denied):
     def run(command, **kwargs):
         if command[0] == "/test/slack":
             paths.append(Path(command[3]))
-            assert_png(paths[-1].read_bytes())
+            if paths[-1].suffix == ".png":
+                assert_png(paths[-1].read_bytes())
+            else:
+                assert paths[-1].read_bytes() == VALID.encode("utf-8")
         return dispatch(command, **kwargs)
 
     if denied:
@@ -324,7 +371,125 @@ def test_post_cleans_temporary_png_after_upload(upload_transport, denied):
             client.post(VALID, run=run)
     else:
         assert client.post(VALID, run=run)["ok"] is True
-    assert len(requests) == 1
-    assert len(paths) == 1
-    assert not paths[0].exists()
-    assert not paths[0].parent.exists()
+    expected = 1 if denied else 2
+    assert len(requests) == expected
+    assert len(paths) == expected
+    for path in paths:
+        assert not path.exists()
+        assert not path.parent.exists()
+
+
+@pytest.mark.parametrize("stdin", [False, True], ids=["file", "stdin"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"flowchart LR\n  A --> B\n",
+        'flowchart LR\r\n  A["Café ☕"] --> B\r\n'.encode(),
+        b"flowchart LR\n  A --> B",
+    ],
+    ids=["lf", "crlf-unicode", "no-final-newline"],
+)
+def test_post_cli_preserves_renderer_bytes_through_upload_proxy(
+    tmp_path, monkeypatch, upload_transport, stdin, raw
+):
+    dispatch, requests, _ = upload_transport
+    monkeypatch.delenv("MERMAID_ATTACH_SOURCE", raising=False)
+    rendered = []
+
+    def run(command, **kwargs):
+        if command[0] == "/test/mmdc":
+            rendered.append(Path(command[command.index("--input") + 1]).read_bytes())
+        return dispatch(command, **kwargs)
+
+    monkeypatch.setitem(client.post.__kwdefaults__, "run", run)
+    source = tmp_path / "input.mmd"
+    source.write_bytes(raw)
+    result = CliRunner().invoke(
+        app,
+        ["post", "-" if stdin else str(source), "--filename", "service.architecture.png"],
+        input=raw if stdin else None,
+    )
+    assert result.exit_code == 0, result.output
+    assert rendered == [raw]
+    assert len(requests) == 2
+    queries = [urllib.parse.parse_qs(urllib.parse.urlparse(r.full_url).query) for r in requests]
+    assert [q["filename"] for q in queries] == [
+        ["service.architecture.png"],
+        ["service.architecture.mmd"],
+    ]
+    for request, query in zip(requests, queries, strict=True):
+        assert request.get_method() == "POST"
+        assert urllib.parse.urlparse(request.full_url).path == "/api/slack/files/upload"
+        assert query["channel_id"] == ["C1234567890"]
+        assert query["thread_ts"] == ["1700000000.000100"]
+    assert_png(requests[0].data)
+    assert requests[1].data == rendered[0] == raw
+    assert requests[1].get_header("Content-type") == "text/plain"
+
+
+@pytest.mark.parametrize("failure", ["parse", "spawn", "timeout", "bad-png"])
+def test_post_cli_render_failure_uploads_source_and_explains_failure(
+    tmp_path, monkeypatch, upload_transport, failure
+):
+    dispatch, requests, _ = upload_transport
+    monkeypatch.delenv("MERMAID_ATTACH_SOURCE", raising=False)
+    raw = 'flowchart LR\r\n  A["Café"] --> B'.encode()
+
+    def run(command, **kwargs):
+        if command[0] == "/test/mmdc":
+            assert Path(command[command.index("--input") + 1]).read_bytes() == raw
+            if failure == "spawn":
+                raise FileNotFoundError("renderer unavailable")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if failure == "bad-png":
+                Path(command[command.index("--output") + 1]).write_bytes(b"not a PNG")
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 1, "", "Parse error on line 2")
+        return dispatch(command, **kwargs)
+
+    monkeypatch.setitem(client.post.__kwdefaults__, "run", run)
+    result = CliRunner().invoke(app, ["post", "-", "--comment", "Architecture"], input=raw)
+    assert result.exit_code == 1, result.output
+    text = " ".join(result.output.split())
+    assert "render failed" in text
+    assert "could not be rendered" in text
+    assert "attached to the thread as diagram.mmd" in text
+    assert "nothing was uploaded" not in text
+    [request] = requests
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+    assert urllib.parse.urlparse(request.full_url).path == "/api/slack/files/upload"
+    assert query["filename"] == ["diagram.mmd"]
+    assert query["channel_id"] == ["C1234567890"]
+    assert query["thread_ts"] == ["1700000000.000100"]
+    assert query["initial_comment"] == [
+        "Architecture\nDiagram rendering failed; the Mermaid source is attached."
+    ]
+    assert request.data == raw
+
+
+@pytest.mark.parametrize("setting", [None, "1", "0", " FaLsE ", "no", "off"])
+@pytest.mark.parametrize("render_fails", [False, True], ids=["render-ok", "render-fails"])
+def test_post_cli_environment_switch_controls_both_upload_paths(
+    monkeypatch, upload_transport, setting, render_fails
+):
+    dispatch, requests, _ = upload_transport
+    if setting is None:
+        monkeypatch.delenv("MERMAID_ATTACH_SOURCE", raising=False)
+    else:
+        monkeypatch.setenv("MERMAID_ATTACH_SOURCE", setting)
+
+    def run(command, **kwargs):
+        if command[0] == "/test/mmdc" and render_fails:
+            return subprocess.CompletedProcess(command, 1, "", "Parse error")
+        return dispatch(command, **kwargs)
+
+    monkeypatch.setitem(client.post.__kwdefaults__, "run", run)
+    result = CliRunner().invoke(app, ["post", "-"], input=VALID)
+    assert result.exit_code == (1 if render_fails else 0), result.output
+    enabled = setting in (None, "1")
+    expected = ([] if render_fails else ["diagram.png"]) + (["diagram.mmd"] if enabled else [])
+    assert [
+        urllib.parse.parse_qs(urllib.parse.urlparse(r.full_url).query)["filename"][0]
+        for r in requests
+    ] == expected
